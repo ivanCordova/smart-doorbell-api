@@ -77,6 +77,105 @@ Cuando `doorbell-api` detecta una persona, notifica a `doorbell-voice` en `/api/
 │       └── requirements.txt
 ```
 
+## Stack tecnológico por sección de la arquitectura
+
+Resumen de lenguajes, tecnologías y librerías usadas en cada parte del sistema:
+
+| Sección de la arquitectura | Lenguajes | Tecnologías / frameworks | Librerías y modelos principales |
+|---|---|---|---|
+| Infraestructura y orquestación | YAML, Dockerfile, Bash | Docker, Docker Compose v2, healthchecks | Imágenes `python:3.11-slim`; `curl`, `urllib` (stdlib) |
+| Gateway de video (`services/api`) | Python 3.11, HTML5, CSS3, JavaScript | FastAPI, Uvicorn, MJPEG, Jinja2 | OpenCV, NumPy, Pydantic, `python-multipart`; modelos ONNX YuNet y SFace |
+| Panel web | HTML5, CSS3, JavaScript (vanilla) | Fetch API, FormData, `multipart/x-mixed-replace` | Sin framework de frontend |
+| Servicio de voz (`services/voice`) | Python 3.11 | FastAPI, Uvicorn, FSM por hilos, ALSA/PipeWire | `sounddevice`, Vosk, Piper, `pyttsx3` + espeak-ng |
+| Servicio NLU (`services/nlu`) | Python 3.11 | FastAPI, Uvicorn, PLN de 4 capas | spaCy + `es_core_news_sm`, `re`, `dataclasses`, `enum` |
+| Comunicación entre servicios | JSON sobre HTTP | REST, red interna de Docker Compose | `urllib.request` (stdlib) |
+| ESP32-CAM (hardware externo) | C++ (firmware Arduino, fuera del repo) | Servidor HTTP MJPEG y endpoints de relé | Cámara MJPEG en `:81`, relé HTTP `/relay/on` y `/relay/off` |
+| Persistencia | JSON, JPG | Sistema de archivos y estado en memoria | `json` (stdlib), OpenCV para imágenes |
+
+### Infraestructura y orquestación
+
+- **Lenguajes:** YAML (`docker-compose.yml`), Dockerfile y Bash (comandos de operación y healthchecks).
+- **Tecnologías:** Docker, Docker Compose v2 y una red interna de Compose que resuelve los nombres `doorbell-api`, `doorbell-voice` y `doorbell-nlu`.
+- **Base de las imágenes:** `python:3.11-slim` para los tres servicios.
+- **Healthchecks:** ejecutados con `python -c` y `urllib.request` de la biblioteca estándar.
+- **Dependencias del sistema:** `libglib2.0-0` y `curl` en el API; `libportaudio2`, `espeak-ng`, `alsa-utils`, `libasound2-plugins`, `pulseaudio-utils`, `libgomp1`, `unzip` y `libatomic1` en voz.
+- **Persistencia de contenedores:** volúmenes bind para `captures/` y `known_faces/`, además del socket de PipeWire y `/dev/snd`.
+
+### Gateway de video — `services/api`
+
+- **Lenguajes:** Python 3.11 en el backend; HTML5, CSS3 y JavaScript en las plantillas.
+- **Framework HTTP:** FastAPI sobre Uvicorn, con modelos de entrada validados por Pydantic.
+- **Visión por computadora:** OpenCV (`opencv-python-headless`) y NumPy.
+  - Detección de rostros con `cv2.FaceDetectorYN` y el modelo ONNX **YuNet**.
+  - Reconocimiento facial con `cv2.FaceRecognizerSF` y el modelo ONNX **SFace** (similitud coseno).
+  - Captura del stream MJPEG con `cv2.VideoCapture`, codificación JPEG con `cv2.imencode` y anotación de imágenes con `cv2.rectangle` / `cv2.putText`.
+- **Streaming:** `StreamingResponse` de FastAPI/Starlette con `multipart/x-mixed-replace` para retransmitir MJPEG al navegador.
+- **Plantillas:** Jinja2 (`Jinja2Templates`) para renderizar `home.html` y `register.html`.
+- **Carga de archivos:** `python-multipart` para el formulario de registro de personas.
+- **Concurrencia:** `threading` (hilos daemon para el bucle de captura y las notificaciones de voz), `asyncio` y cerrojos (`RLock` / `Lock`).
+- **Comunicación saliente:** `urllib.request` de la biblioteca estándar para llamar al relé y al servicio de voz.
+- **Persistencia:** metadatos en `known_faces/persons.json` con el módulo `json`; fotos y capturas como archivos JPG.
+- **Utilidades de la stdlib:** `re`, `os`, `time`, `datetime`, `contextlib.asynccontextmanager` y `typing`.
+- **Pruebas:** `unittest` y `unittest.mock` en `tests/test_relay.py` (sin dependencias adicionales).
+
+### Panel web
+
+- **Lenguajes:** HTML5, CSS3 y JavaScript estándar (sin transpiladores ni frameworks como React o Vue).
+- **Renderizado:** plantillas Jinja2 servidas por FastAPI.
+- **Interacción:** Fetch API para consultar `/api/system/status`, registrar personas y cambiar la URL del stream; `FormData` para enviar imágenes.
+- **Video:** etiqueta `<img>` apuntando a `/video_feed`, que consume el stream MJPEG del backend.
+- **Estilos:** CSS embebido con variables, Grid y media queries; no usa Tailwind, Bootstrap ni preprocesadores.
+- **Actualización:** `setInterval` y actualización del DOM para reflejar estado de cámara, IA e historial.
+
+### Servicio de voz — `services/voice`
+
+- **Lenguaje:** Python 3.11.
+- **Framework HTTP:** FastAPI sobre Uvicorn, con Pydantic para los cuerpos de las peticiones.
+- **Reconocimiento de voz (ASR):** Vosk (`vosk>=0.3.45`) con el modelo `vosk-model-small-es-0.42` y `KaldiRecognizer` (decodificación WFST).
+- **Captura de audio:** `sounddevice` (enlace a PortAudio) mediante `RawInputStream` a 16 kHz, mono, `int16`.
+- **Procesamiento concurrente:** `threading`, `queue.Queue` y una máquina de estados finitos (`ESPERA_WAKEWORD`, `ANUNCIANDO`, `ESCUCHA_COMANDO`).
+- **TTS neuronal:** `piper-tts` con modelos ONNX (por defecto `es_MX-claude-high`), síntesis a WAV con el módulo `wave` y reproducción con `aplay`.
+- **TTS de respaldo:** `pyttsx3` sobre `espeak-ng` (voz `roa/es-419` por defecto).
+- **Audio del sistema:** ALSA, PortAudio, PipeWire/PulseAudio y `libasound2-plugins`; `asound.conf` redirige el dispositivo ALSA predeterminado a PulseAudio/PipeWire.
+- **Subprocess y archivos temporales:** `subprocess`, `tempfile` y `pathlib` para generar y reproducir los WAV.
+- **Comunicación saliente:** `urllib.request` (stdlib) para consultar al NLU y enviar la orden al API.
+- **Utilidades de la stdlib:** `os`, `json`, `re`, `time` y `threading`.
+
+### Servicio NLU — `services/nlu`
+
+- **Lenguaje:** Python 3.11.
+- **Framework HTTP:** FastAPI sobre Uvicorn, con Pydantic para validar `{"text": ...}`.
+- **PLN / sintaxis:** spaCy `>=3.7` con el modelo español `es_core_news_sm`; extracción de lemas, dependencias (`ROOT`, `obj`, `obl`, `nmod`) y detección de negación mediante `advmod`.
+- **Capa léxica:** módulo `re` con expresiones regulares precompiladas para limpiar muletillas y ruido del ASR.
+- **Capa semántica / ontología:** `dataclasses`, `enum.Enum`, `typing` y `threading.RLock`; estados de los puntos de acceso en memoria.
+- **Capa de ejecución:** módulo `json` para trazar acciones y un hook preparado para integrar hardware (`RPi.GPIO`, `pyserial` o `paho-mqtt`), sin dependencias activas.
+- **Compatibilidad:** `intents.py` usa `re` y `unicodedata` para las frases heredadas del prototipo.
+- **Comunicación saliente:** `urllib.request` (stdlib) para consultar `/api/status` y `/api/system/status` del API cuando la intención es `CHECK`.
+- **Pruebas:** runner de aceptación propio con `python -m app.main --verificar` y ejecución de una frase con `python -m app.main "abre la puerta"`.
+
+### Comunicación entre servicios
+
+- **Protocolo:** HTTP/JSON (REST) sobre la red interna de Docker Compose.
+- **Cliente HTTP:** `urllib.request` de la biblioteca estándar en los tres servicios; no se usa `requests` ni `httpx`.
+- **Endpoints de integración:** `/api/voice/announce` (API → voz), `/api/nlu/interpret` (voz → NLU) y `/api/system/voice-command` (voz → API).
+- **Video:** MJPEG sobre HTTP con `multipart/x-mixed-replace`.
+- **Configuración:** variables de entorno inyectadas por `docker-compose.yml` y documentadas en `.env.example`.
+
+### ESP32-CAM y hardware externo
+
+- **Firmware:** C++ sobre Arduino (fuera de este repositorio); no se compila ni se despliega desde aquí.
+- **Stream:** servidor HTTP MJPEG accesible en el puerto `81` (configurable con `ESP32_STREAM_URL`).
+- **Relé:** endpoints HTTP `/relay/on` y `/relay/off` en el puerto HTTP estándar del dispositivo; el API los invoca con `urllib.request`.
+- **Integración local:** el API consume el stream con OpenCV y deriva la URL del relé a partir de la misma IP configurada en el panel web.
+
+### Resumen de lenguajes y herramientas transversales
+
+- **Lenguajes:** Python 3.11, HTML5, CSS3, JavaScript, YAML, JSON, Dockerfile y Bash.
+- **Control de versiones:** Git.
+- **Contenedores:** Docker y Docker Compose v2.
+- **Pruebas:** `unittest` / `unittest.mock` en el API y runner de aceptación en el NLU.
+- **Documentación de API:** metadatos de FastAPI (título y endpoints), sin generación OpenAPI adicional.
+
 ## Requisitos
 
 - Docker y Docker Compose v2.
