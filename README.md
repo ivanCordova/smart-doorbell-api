@@ -35,6 +35,7 @@ Cuando `doorbell-api` detecta una persona, notifica a `doorbell-voice` en `/api/
 - Wake word configurable (por defecto "Portero") y captura de comandos en español con Vosk.
 - PLN modular: normaliza conservando acentos, ignora muletillas, extrae lemas/dependencias con spaCy y bloquea negaciones ("no abras" ≠ "abre").
 - Ontología de acceso: resuelve sinónimos (`zaguán` → `PORTON_COCHERA`), valida estado y evita re-disparar hardware en órdenes redundantes.
+- Relé de la cámara: `OPEN` llama a `/relay/on` y `REJECT` a `/relay/off` sobre la IP del stream configurada en la web, ignorando el puerto MJPEG (por ejemplo `:81`).
 - Anuncios y respuestas por TTS neuronal con Piper (respaldo espeak).
 - Mitigación de eco: se descarta el audio capturado durante el TTS y se aplica un cooldown antes de volver a escuchar la palabra clave.
 - Persistencia simple: metadatos en `services/api/known_faces/persons.json` y capturas en `services/api/captures/`.
@@ -48,6 +49,8 @@ Cuando `doorbell-api` detecta una persona, notifica a `doorbell-voice` en `/api/
 ├── services/
 │   ├── api/
 │   │   ├── app/main.py
+│   │   ├── app/relay.py               # Relé HTTP de la cámara (/relay/on|off)
+│   │   ├── tests/test_relay.py
 │   │   ├── templates/
 │   │   ├── models/             # Modelos ONNX (no se versionan)
 │   │   ├── captures/           # Capturas de eventos (no se versionan)
@@ -77,7 +80,7 @@ Cuando `doorbell-api` detecta una persona, notifica a `doorbell-voice` en `/api/
 ## Requisitos
 
 - Docker y Docker Compose v2.
-- Stream MJPEG accesible desde la cámara, por ejemplo `http://192.168.68.108/mjpeg`.
+- Stream MJPEG accesible desde la cámara, por ejemplo `http://192.168.8.32:81/mjpeg`.
 - Raspberry Pi (arm64) o Linux para el servicio de voz con audio real.
 - Acceso a `/dev/snd` y pertenencia al grupo `audio` del host.
 
@@ -97,7 +100,9 @@ cp .env.example .env
 
 | Variable | Descripción | Valor por defecto |
 |---|---|---|
-| `ESP32_STREAM_URL` | URL del stream MJPEG del ESP32-CAM | `http://192.168.68.108/mjpeg` |
+| `ESP32_STREAM_URL` | URL del stream MJPEG del ESP32-CAM | `http://192.168.8.32:81/mjpeg` |
+| `CAMERA_ROTATION` | Rotación del frame de cámara: `none`, `cw90`, `ccw90`, `180` | `cw90` |
+| `RELAY_TIMEOUT` | Timeout de la petición HTTP al relé de la cámara | `1.5` |
 | `AUDIO_GID` | GID del grupo `audio` del host | `29` |
 | `WAKE_WORD` | Palabra clave que activa al asistente | `portero` |
 | `WAKE_TIMEOUT` | Segundos de espera por la orden tras la palabra clave | `6.0` |
@@ -258,7 +263,43 @@ El endpoint `/health` indica el motor activo:
 | `POST` | `/api/persons/register` | Registrar persona |
 | `DELETE` | `/api/persons/{person_id}` | Eliminar persona |
 | `GET` | `/api/status` | Healthcheck y resumen del sistema |
-| `POST` | `/api/system/voice-command` | Recibir órdenes del servicio de voz |
+| `POST` | `/api/system/voice-command` | Recibir órdenes del servicio de voz (`OPEN`→relé on, `REJECT`→relé off) |
+
+### Control del relé de la cámara
+
+La URL del relé se deriva en cada orden de `system_state["stream_url"]`, es
+decir, de la IP que se haya configurado desde la aplicación web. El puerto del
+stream **no se propaga**: en la ESP32-CAM `:81` suele ser un servidor MJPEG
+exclusivo, mientras que el relé responde en el puerto HTTP estándar (`80` para
+`http`, `443` para `https`).
+
+| Orden | Petición |
+|---|---|
+| `OPEN` | `GET http://IP_DE_LA_CAMARA/relay/on` |
+| `REJECT` | `GET http://IP_DE_LA_CAMARA/relay/off` |
+| `CHECK` / `NONE` | Sin petición al relé |
+
+Por ejemplo, si el stream está en `http://192.168.8.32:81/mjpeg`, la orden de
+apertura va a `http://192.168.8.32/relay/on`. Si desde la web se cambia a
+`http://10.0.0.5:81/mjpeg`, la siguiente orden usa
+`http://10.0.0.5/relay/on` sin reiniciar nada. Se conservan las credenciales
+de la URL, si las hubiera.
+
+`Cierra la puerta` y `No abras el portón` llegan como `REJECT`, por lo que
+ambos envían `/relay/off` (operación idempotente). Si la cámara no responde en
+`RELAY_TIMEOUT` segundos, se imprime un aviso y la orden sigue respondiendo
+`OK`.
+
+```bash
+curl -s -X POST http://localhost:8000/api/system/stream-url \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"http://192.168.8.32:81/mjpeg"}'
+
+curl -s -X POST http://localhost:8000/api/system/voice-command \
+  -H 'Content-Type: application/json' \
+  -d '{"command":"OPEN"}'
+# -> {"status":"ok","executed":"OPEN","relay":"on"}
+```
 
 ## Endpoints del servicio de voz
 
@@ -327,7 +368,7 @@ python -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 
-export ESP32_STREAM_URL="http://192.168.68.108/mjpeg"
+export ESP32_STREAM_URL="http://192.168.8.32:81/mjpeg"
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 

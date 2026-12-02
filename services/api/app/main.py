@@ -17,6 +17,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
+from app.relay import accionar_relay
+
 ESP32_STREAM_URL = os.getenv("ESP32_STREAM_URL", "http://192.168.68.108/mjpeg")
 CAPTURES_DIR = "captures"
 KNOWN_FACES_DIR = "known_faces"
@@ -35,10 +37,14 @@ FRAME_CHECK_INTERVAL = 0.5
 VISIT_GAP_S = float(os.getenv("VISIT_GAP_S", "15.0"))
 # Recordatorio mientras la visita siga sin resolver. 0 lo desactiva.
 VISIT_REMINDER_S = float(os.getenv("VISIT_REMINDER_S", "60.0"))
+RELAY_TIMEOUT = float(os.getenv("RELAY_TIMEOUT", "1.5"))
 COSINE_SIMILARITY_THRESHOLD = 0.363
 MAX_HISTORY = 20
 MAX_CAPTURES = 100
 JPEG_QUALITY = 80
+
+# Rotación aplicada al frame de cámara: none, cw90, ccw90, 180.
+CAMERA_ROTATION = os.getenv("CAMERA_ROTATION", "cw90").strip().lower()
 
 os.makedirs(CAPTURES_DIR, exist_ok=True)
 os.makedirs(KNOWN_FACES_DIR, exist_ok=True)
@@ -263,6 +269,24 @@ def log_detection(frame: np.ndarray, detections: List[Tuple[str, Tuple[int, int,
     prune_captures()
 
 
+_CAMERA_ROTATION_MAP = {
+    "none": None,
+    "cw90": cv2.ROTATE_90_CLOCKWISE,
+    "ccw90": cv2.ROTATE_90_COUNTERCLOCKWISE,
+    "180": cv2.ROTATE_180,
+}
+
+if CAMERA_ROTATION not in _CAMERA_ROTATION_MAP:
+    print(f"⚠️ [Camera] CAMERA_ROTATION='{CAMERA_ROTATION}' no reconocida; se usa sin rotación.")
+_CAMERA_ROTATION_CODE = _CAMERA_ROTATION_MAP.get(CAMERA_ROTATION)
+
+
+def apply_camera_rotation(frame: np.ndarray) -> np.ndarray:
+    if _CAMERA_ROTATION_CODE is None:
+        return frame
+    return cv2.rotate(frame, _CAMERA_ROTATION_CODE)
+
+
 def capture_loop():
     global latest_jpeg_frame, active_capture
 
@@ -293,6 +317,8 @@ def capture_loop():
                 ret, frame = cap.read()
                 if not ret:
                     break
+
+                frame = apply_camera_rotation(frame)
 
                 ok, buffer = cv2.imencode(".jpg", frame,
                                           [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
@@ -512,10 +538,19 @@ def receive_voice_command(payload: VoiceCommandPayload):
             active_visit["ultimo_motivo"] = "resuelta"
             print("✅ [Visit]: Recordatorios detenidos")
 
-    if cmd == "OPEN":
-        # Aquí disparas el pulso GPIO del relevador o cerradura
-        print("⚡ [Acción Física]: Activando relevador de cerradura...")
-    elif cmd == "REJECT":
-        print("🔒 [Acción Lógica]: Acceso denegado/silenciado.")
-        
-    return {"status": "ok", "executed": cmd}
+    relay = None
+    if cmd in {"OPEN", "REJECT"}:
+        # Se lee la URL vigente (la que puede cambiar desde la web), no la
+        # constante de entorno con la que arrancó el contenedor.
+        with state_lock:
+            stream_url = system_state["stream_url"] or ESP32_STREAM_URL
+
+        estado = "on" if cmd == "OPEN" else "off"
+        if cmd == "OPEN":
+            print("⚡ [Acción Física]: Activando relevador de cerradura...")
+        else:
+            print("🔒 [Acción Lógica]: Acceso denegado/silenciado.")
+
+        relay = estado if accionar_relay(stream_url, estado, RELAY_TIMEOUT) else "error"
+
+    return {"status": "ok", "executed": cmd, "relay": relay}

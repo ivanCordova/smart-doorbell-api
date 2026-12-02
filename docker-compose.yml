@@ -9,7 +9,9 @@ services:
     ports:
       - "8000:8000"
     environment:
-      ESP32_STREAM_URL: ${ESP32_STREAM_URL:-http://192.168.68.108/mjpeg}
+      ESP32_STREAM_URL: ${ESP32_STREAM_URL:-http://192.168.8.32:81/mjpeg}
+      CAMERA_ROTATION: ${CAMERA_ROTATION:-cw90}
+      RELAY_TIMEOUT: ${RELAY_TIMEOUT:-1.5}
       VOICE_SERVICE_URL: http://doorbell-voice:8001
       VISIT_GAP_S: ${VISIT_GAP_S:-15.0}
       VISIT_REMINDER_S: ${VISIT_REMINDER_S:-60.0}
